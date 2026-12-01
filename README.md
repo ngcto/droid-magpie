@@ -20,15 +20,26 @@ droid plugin marketplace add ngcto/droid-magpie
 droid plugin install droid-magpie@droid-magpie --scope user
 ```
 
-Start with at least one
-`custom:magpie/<alias>` BYOK entry in `~/.factory/settings.json` so the plugin
-can reuse your configured gateway and key. Keep all Magpie entries on the
-same gateway and key. Literal keys and `${ENV_VAR}` references are supported;
-the plugin never prints keys.
+To initialize a fresh installation without adding a model by hand, export
+`MAGPIE_GW_URL` (the gateway base URL, with or without `/v1`) and
+`MAGPIE_API_KEY` in your environment. From a clone of this repository, run:
 
-For a manual sync from a clone of this repository, run
-`python3 droid-magpie/sync.py` from the repository root. Use
-`--check` to preview whether settings would change. On a Dusk host, run with
+```sh
+python3 droid-magpie/sync.py --init
+```
+
+This creates `~/.factory/settings.json` if needed and imports the live catalog
+without choosing a default model. Droid settings store `${MAGPIE_API_KEY}`,
+not the key itself. Keep `MAGPIE_API_KEY` in the environment that launches
+Droid, including its service environment when running headlessly.
+
+For later manual syncs, run `python3 droid-magpie/sync.py`. Existing
+`custom:magpie/<alias>` entries supply the gateway and key, even with `--init`.
+Keep all Magpie entries on the same gateway and key. Literal keys and
+`${ENV_VAR}` references are supported; the plugin never prints keys.
+
+Use `--check` to preview whether settings would change, including with
+`--init`. On a Dusk host, run with
 `--dusk` to refresh the local Droid picker if it differs from the settings.
 To enable that behavior from the hook on a Dusk host, create an empty
 `~/.factory/magpie-sync-dusk` file. Dusk caches its picker separately. For

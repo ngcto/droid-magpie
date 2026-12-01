@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +22,63 @@ def model(alias, *, output="text", endpoints=()):
 
 
 class SyncTest(unittest.TestCase):
+    def test_init_from_a_fresh_home(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "MAGPIE_GW_URL": "https://magpie.example/v1/",
+            "MAGPIE_API_KEY": "fixture-token",
+        }), patch.object(sync, "get_json", return_value={"data": [model("gpt-6")]}) as network:
+            path = Path(directory) / ".factory" / "settings.json"
+            self.assertEqual(sync.sync(path), "No Droid settings found")
+            network.assert_not_called()
+            self.assertIn("would change", sync.sync(path, init=True, check=True))
+            self.assertFalse(path.parent.exists())
+
+            self.assertIn("settings updated", sync.sync(path, init=True))
+            network.assert_called_with("https://magpie.example/v1/models", {"Authorization": "Bearer fixture-token"})
+            settings = json.loads(path.read_bytes())
+            self.assertEqual(set(settings), {"customModels"})
+            self.assertEqual(settings["customModels"][0]["id"], sync.PREFIX + "gpt-6")
+            self.assertEqual(settings["customModels"][0]["apiKey"], "${MAGPIE_API_KEY}")
+            self.assertNotIn(b"fixture-token", path.read_bytes())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("unchanged", sync.sync(path))
+
+    def test_init_keeps_unrelated_settings_and_uses_existing_connection(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "MAGPIE_GW_URL": "https://bootstrap.example",
+            "MAGPIE_API_KEY": "bootstrap-token",
+        }), patch.object(sync, "get_json", return_value={"data": [model("gpt-6")]}) as network:
+            path = Path(directory) / "settings.json"
+            other = {"id": "custom:other", "model": "other"}
+            prefs = {"customModels": [other], "sessionDefaultSettings": {"model": other["id"]}}
+            path.write_text(json.dumps(prefs))
+            self.assertEqual(sync.sync(path), "No existing Magpie BYOK entries found")
+            network.assert_not_called()
+            sync.sync(path, init=True)
+            settings = json.loads(path.read_bytes())
+            self.assertEqual(settings["customModels"][0], other)
+            self.assertEqual(settings["sessionDefaultSettings"], prefs["sessionDefaultSettings"])
+            os.environ["MAGPIE_GW_URL"] = "https://different.example"
+            sync.sync(path, init=True)
+            network.assert_called_with("https://bootstrap.example/v1/models", {"Authorization": "Bearer bootstrap-token"})
+
+    def test_cli_init_errors_without_writing_settings(self):
+        script = Path(sync.__file__).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            env = {**os.environ, "FACTORY_HOME_OVERRIDE": directory, "MAGPIE_GW_URL": "http://magpie.example"}
+            env.pop("MAGPIE_API_KEY", None)
+            args = [sys.executable, str(script), "--init"]
+            for env_key in (None, "test-secret"):
+                if env_key is not None:
+                    env["MAGPIE_API_KEY"] = env_key
+                result = subprocess.run(args, env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("MAGPIE_API_KEY", result.stderr)
+                self.assertNotIn("test-secret", result.stderr + result.stdout)
+                self.assertFalse((Path(directory) / ".factory/settings.json").exists())
+            hook = subprocess.run(args + ["--hook"], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(hook.returncode, 2)
+
     def test_compact_and_merge(self):
         old = {"id": sync.PREFIX + "gpt-6", "model": "gpt-6", "displayName": "Mine", "provider": "openai"}
         missing = {"id": sync.PREFIX + "missing", "model": "missing"}

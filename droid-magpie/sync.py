@@ -1,6 +1,7 @@
 """Synchronize Magpie BYOK aliases without changing model selections."""
 
 import argparse
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -16,6 +17,7 @@ PREFIX = "custom:magpie/"
 DUSK = "http://127.0.0.1:8799/api"
 ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 ENV = re.compile(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}")
+INIT_KEY = "${MAGPIE_API_KEY}"
 CHAT_ENDPOINTS = {"/v1/chat/completions", "/v1/responses", "/v1/messages"}
 
 
@@ -58,6 +60,14 @@ def gateway(entries):
     if not token or "${" in token:
         raise ValueError("Magpie API key is unavailable")
     return next(iter(roots)), template, token
+
+
+def initial_gateway():
+    root = os.environ.get("MAGPIE_GW_URL", "").strip()
+    token = os.environ.get("MAGPIE_API_KEY", "")
+    if not (root and token.strip()) or "${" in token:
+        raise ValueError("Set MAGPIE_GW_URL and MAGPIE_API_KEY for initialization")
+    return gateway_root(root), INIT_KEY, token
 
 
 def protocol(model):
@@ -177,15 +187,26 @@ def write_json(path, original, value):
             temporary.unlink(missing_ok=True)
 
 
-def sync(path, *, dusk=False, check=False):
-    if not path.exists():
+def sync(path, *, init=False, dusk=False, check=False):
+    if not init and not path.exists():
         return "No Droid settings found"
-    with (path.parent / "magpie-sync.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        original = path.read_bytes()
-        settings = json.loads(original)
+    with ExitStack() as stack:
+        if init and not check:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.parent.is_dir():
+            lock = stack.enter_context((path.parent / "magpie-sync.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            original = path.read_bytes()
+        except FileNotFoundError:
+            if not init:
+                return "No Droid settings found"
+            original = None
+        settings = json.loads(original) if original is not None else {}
         entries = settings.get("customModels", [])
         connection = gateway(entries)
+        if not connection and init:
+            connection = initial_gateway()
         if not connection:
             return "No existing Magpie BYOK entries found"
         root, template, token = connection
@@ -212,20 +233,24 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hook", action="store_true", help="Run silently as a SessionStart hook")
+    parser.add_argument("--init", action="store_true", help="Bootstrap from MAGPIE_GW_URL and MAGPIE_API_KEY without an existing model")
     parser.add_argument("--check", action="store_true", help="Check the gateway without writing settings")
     parser.add_argument("--dusk", action="store_true", help="Also refresh a local Dusk picker if needed")
     args = parser.parse_args()
+    if args.init and args.hook:
+        parser.error("--init is only for manual sync")
     home = Path(os.environ.get("FACTORY_HOME_OVERRIDE") or Path.home())
     try:
         settings = (home / ".factory" / "settings.json").resolve()
         dusk = args.dusk or (args.hook and settings.with_name("magpie-sync-dusk").is_file())
-        result = sync(settings, dusk=dusk, check=args.check)
+        result = sync(settings, init=args.init, dusk=dusk, check=args.check)
     except BlockingIOError:
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration):
         # Never print a response body, parsed credential, or URL from settings.
         if not args.hook:
-            print("Magpie sync failed; check Droid BYOK settings and gateway availability.", file=sys.stderr)
+            inputs = "MAGPIE_GW_URL, MAGPIE_API_KEY, and Droid BYOK settings" if args.init else "Droid BYOK settings"
+            print(f"Magpie sync failed; check {inputs} and gateway availability.", file=sys.stderr)
         return 0 if args.hook else 1
     if not args.hook:
         print(result)
